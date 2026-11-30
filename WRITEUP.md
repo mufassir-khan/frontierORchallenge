@@ -14,7 +14,7 @@ This submission contains six optimization algorithms, each in its own problem fo
 
 **Problem.** Select a subset of prize-bearing cities and visit them in one depot-to-depot tour within a travel budget. Maximize collected prize while visiting at least three distinct cities, including the depot.
 
-**Algorithm.** Construct a feasible starting cycle using prize-aware insertion and 2-opt, then run adaptive destroy-and-repair. The default `segment-repair` mode reserves up to the final 20 search seconds for CP-SAT path repair using two workers: freeze most of the tour, replace a short section with a higher-prize path, and retain only validated improvements. Under the 60-second CLI limit, search ends around 55 seconds to leave time for output. OR-Tools and NumPy are required; PyVRP is only used by optional legacy modes. Progress logs are enabled with `FRONTIER_PROGRESS=1`.
+**Algorithm.** Construct a feasible starting cycle with prize-aware insertion and 2-opt, then use adaptive destroy-and-repair while retaining the last 20 improving tours. The default `recombine` mode reserves up to the final 20 search seconds for two-worker CP-SAT. Its sparse graph combines elite-tour edges, every incumbent edge, and cheap alternatives; it chooses cities and reconnects the whole tour under the original travel budget. Only validated improvements replace the incumbent. Under the 60-second CLI limit, search ends around 55 seconds to leave time for output. OR-Tools and NumPy are required; no new package is needed. Prior `block-repair` and `segment-repair` modes remain available. Enable progress logs with `FRONTIER_PROGRESS=1`.
 
 [Implementation](submission/fischetti1998/model.py)
 
@@ -75,9 +75,13 @@ The downloaded `instances` folders are preserved. The historical [portfolio repo
 
 ## Current orienteering search and experiments
 
-The best submitted destroy-and-repair implementation was restored from `submission 2` and is now extended with CP-SAT segment repair. Both the CLI and model default to `segment-repair`; `--search destroy-repair` selects the prior algorithm, while `baseline` and `hybrid` remain available. This supersedes the historical orienteering restoration described above.
+The best submitted destroy-and-repair implementation was restored from `submission 2` and is now extended with CP-SAT segment repair. Both the CLI and model now default to `recombine`; `--search destroy-repair` selects the prior algorithm, while `baseline` and `hybrid` remain available. This supersedes the historical orienteering restoration described above.
 
 On public `large_instance_1`, matched 60-second experiments with seeds 0, 1, and 2 gave prior-algorithm objectives 16,494 / 16,408 / 16,315 and segment-repair objectives 16,494 / 16,564 / 16,350. Mean objective improved by 0.39%; all six solutions passed independent validation and finished in approximately 55 seconds. These are local results, not measured private leaderboard improvements. Wall-clock search and parallel CP-SAT can vary between runs. See [results](tests/orienteering_options/segment-summary.json).
+
+A subsequent three-seed 60-second comparison gave current segment-repair prizes 16,417 / 16,316 / 16,302, block-repair prizes 16,543 / 16,674 / 16,535, and wider-segment prizes 16,605 / 16,386 / 16,452. Block repair improved the mean by 1.46% and was selected as the new default. Graph-guided removal scored 16,146 in its one screening run. All outputs were feasible and finished in about 55 seconds. Identical-start 20-second repair diagnostics were mixed: segment repair won one and block repair won one, so the new method is not uniformly better. Timing-dependent search varies across runs, and these results do not establish private-instance gains. Results and reproducible experiments are in `tests/orienteering_next/`.
+
+The latest two-seed comparison selected elite-tour recombination as the default: objectives 16,621 and 16,747 versus block repair's 16,436 and 16,532, a 1.21% mean improvement. Sparse whole-tour search without the elite pool averaged +0.11%; temporary budget violations and city-selection search averaged -0.57% and -0.52%. All ten outputs were feasible and under 60 seconds. These public-instance results do not establish private-score gains. See [results](tests/orienteering_global/report.json). No other problem solver was changed.
 
 Run the default with `python tests/run_benchmarks.py --slugs fischetti1998 --instances large_instance_1 --time-limit 60`.
 

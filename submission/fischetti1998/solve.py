@@ -24,7 +24,7 @@ def main(argv=None):
     command.add_argument('--output', required=True, type=Path)
     command.add_argument('--time-limit', type=float, default=60.0)
     command.add_argument('--seed', type=int, default=0)
-    command.add_argument('--search', choices=['baseline','destroy-repair','hybrid','segment-repair'],default='segment-repair')
+    command.add_argument('--search', choices=['baseline','destroy-repair','hybrid','segment-repair','block-repair','recombine'],default='recombine')
     args = command.parse_args(argv)
     if not math.isfinite(args.time_limit) or args.time_limit <= 0:
         command.error('--time-limit must be finite and positive')

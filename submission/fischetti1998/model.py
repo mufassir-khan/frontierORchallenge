@@ -1,8 +1,9 @@
-"""Orienteering with prize-aware destroy-and-repair and CP-SAT segment repair.
+"""Orienteering with prize-aware destroy-and-repair and elite-tour recombination.
 
-The default search reserves up to 20 seconds for two-worker CP-SAT path
-repairs. Every replacement preserves feasibility and improves prize, or keeps
-prize while shortening travel. Legacy search modes remain available.
+The default search retains up to 20 improving tours and reserves up to 20
+seconds for two-worker CP-SAT to recombine their edges with cheap alternatives.
+The incumbent remains available; only validated improvements replace it.
+Legacy search modes remain available.
 """
 from __future__ import annotations
 
@@ -156,7 +157,7 @@ class Orienteering:
                         best = route[:]
         return best
 
-    def destroy_repair(self, initial, deadline, seed):
+    def destroy_repair(self, initial, deadline, seed, elite_pool=None):
         """Prize-aware removal, randomized insertion, and route shortening."""
         import os
         import sys
@@ -238,6 +239,9 @@ class Orienteering:
                 gain=value-best_value
                 gains[operator]+=max(1,gain)
                 best,best_value=route[:],value
+                if elite_pool is not None:
+                    elite_pool.append(route[:])
+                    del elite_pool[:-20]
                 if verbose:
                     print(f'[destroy-repair] iteration={iterations} best={value} travel={self.length(best)}/{self.budget}',file=sys.stderr,flush=True)
             remaining=max(0,(deadline-time.monotonic())/max(.001,deadline-began))
@@ -337,6 +341,148 @@ class Orienteering:
         return best
 
 
+    def block_repair(self, initial, deadline, seed):
+        """Reorder fixed route chains and exchange scattered optional cities."""
+        import os
+        import random
+        import sys
+        from ortools.sat.python import cp_model
+
+        p = self
+        began = time.monotonic()
+        verbose = os.environ.get('FRONTIER_PROGRESS') == '1'
+        if verbose:
+            print(f'[block-repair] starting objective={p.value(initial)} workers=2', file=sys.stderr, flush=True)
+        rng=random.Random(seed)
+        best=initial[:]
+        attempts=0
+        while time.monotonic()<deadline-.1:
+            unused=list(set(range(p.size))-set(best))
+            if not unused: break
+            center=rng.choice(unused)
+            amount=min(rng.choice([8,12,18]),len(best)-3)
+            if attempts%3==0:
+                removed=set(rng.sample(best[1:-1],amount))
+            else:
+                removed=set(sorted(best[1:-1],key=lambda v:p.distance[center][v]+rng.random()*2)[:amount])
+            blocks=[[p.depot]]
+            mapping={p.depot:0}
+            chain=[]
+            for v in best[1:-1]:
+                if v in removed:
+                    if chain:
+                        blocks.append(chain);chain=[]
+                else: chain.append(v)
+            if chain: blocks.append(chain)
+            required=len(blocks)
+            ranked=sorted(unused,key=lambda v:p.prize[v]*rng.uniform(.7,1.3)/max(1,min(p.distance[v][u] for u in removed))**2,reverse=True)
+            blocks += [[v] for v in sorted(removed)+ranked[:24]]
+            for i,block in enumerate(blocks):
+                for v in block: mapping[v]=i
+            old=[]
+            for v in best[:-1]:
+                if not old or old[-1]!=mapping[v]:old.append(mapping[v])
+            old_edges=set(zip(old,old[1:]+old[:1]))
+            internal=sum(p.length(block) for block in blocks[:required])
+            n=len(blocks)
+            model=cp_model.CpModel()
+            arcs=[]; edges={}; selected={}
+            for i in range(required,n):
+                selected[i]=model.new_bool_var(f'y{i}')
+                arcs.append((i,i,selected[i].Not()))
+            for i in range(n):
+                # Sparse arcs retain every warm-start edge, and cheap alternatives.
+                targets=sorted((j for j in range(n) if i!=j),key=lambda j:p.distance[blocks[i][-1]][blocks[j][0]])[:18]
+                targets=set(targets)|{j for a,j in old_edges if a==i}
+                for j in targets:
+                    var=model.new_bool_var(f'x{i}_{j}')
+                    edges[i,j]=var;arcs.append((i,j,var))
+                    model.add_hint(var,int((i,j) in old_edges))
+            model.add_circuit(arcs)
+            travel=internal+sum(p.distance[blocks[i][-1]][blocks[j][0]]*var for (i,j),var in edges.items())
+            model.add(travel<=p.budget)
+            model.add(sum(selected.values())+sum(len(b) for b in blocks[:required])>=3)
+            prize=sum(p.prize[blocks[i][0]]*v for i,v in selected.items())
+            model.maximize(prize*(p.budget+1)-travel)
+            for i,var in selected.items():model.add_hint(var,int(blocks[i][0] in removed))
+            remaining=deadline-time.monotonic()
+            if remaining<.02:break
+            solver=cp_model.CpSolver()
+            solver.parameters.num_search_workers=2
+            solver.parameters.random_seed=rng.randrange(2**30)
+            solver.parameters.max_time_in_seconds=min(1.2,remaining-.01)
+            status=solver.solve(model);attempts+=1
+            if status not in (cp_model.FEASIBLE,cp_model.OPTIMAL):continue
+            successors={i:j for (i,j),var in edges.items() if solver.boolean_value(var)}
+            route=[p.depot]; node=successors[0]
+            while node!=0:
+                route+=blocks[node];node=successors[node]
+            route.append(p.depot)
+            if not p.valid(route):
+                raise RuntimeError('Invalid block-repair candidate')
+            if (p.value(route),-p.length(route))>(p.value(best),-p.length(best)):
+                best=route
+                if verbose:
+                    print(f'[block-repair] attempt={attempts} best={p.value(best)} elapsed={time.monotonic()-began:.2f}',file=sys.stderr,flush=True)
+        if verbose:
+            print(f'[block-repair] finished attempts={attempts} best={p.value(best)}',file=sys.stderr,flush=True)
+        return best
+
+
+    def recombine(self, initial, deadline, seed, pool):
+        """Recombine elite tour edges with cheap arcs, preserving the incumbent."""
+        import os
+        import random
+        import sys
+        from ortools.sat.python import cp_model
+
+        p = self
+        if time.monotonic() >= deadline:
+            return initial
+        verbose = os.environ.get('FRONTIER_PROGRESS') == '1'
+        n=p.size; rng=random.Random(seed); model=cp_model.CpModel()
+        selected={v:model.new_bool_var(f'y{v}') for v in range(n) if v!=p.depot}
+        arcs=[(v,v,x.Not()) for v,x in selected.items()]
+        old=set(zip(initial,initial[1:])); edge_set=set(old)
+        if pool is not None:
+            for route in pool:
+                for a,b in zip(route,route[1:]):edge_set.update(((a,b),(b,a)))
+        for a in range(n):
+            count=4 if pool is not None else 12
+            near=sorted((b for b in range(n) if b!=a),key=lambda b:(p.distance[a][b],-p.prize[b]+rng.random()*30))[:count]
+            for b in near:edge_set.update(((a,b),(b,a)))
+        edges={}
+        for a,b in sorted(edge_set):
+            var=model.new_bool_var(f'e{a}_{b}');edges[a,b]=var;arcs.append((a,b,var))
+            model.add_hint(var,int((a,b) in old))
+        model.add_circuit(arcs)
+        for v,x in selected.items():model.add_hint(x,int(v in initial))
+        model.add(sum(selected.values())>=2)
+        travel=sum(p.distance[a][b]*x for (a,b),x in edges.items())
+        model.add(travel<=p.budget)
+        model.maximize(sum(p.prize[v]*x for v,x in selected.items())*(p.budget+1)-travel)
+        solver=cp_model.CpSolver();solver.parameters.num_search_workers=2
+        solver.parameters.random_seed=seed
+        solver.parameters.max_time_in_seconds=max(.001,deadline-time.monotonic()-.1)
+        if time.monotonic() >= deadline:
+            return initial
+        status=solver.solve(model)
+        if verbose:
+            print(f'[recombine] status={solver.status_name(status)} arcs={len(edges)} pool={len(pool)}',file=sys.stderr,flush=True)
+        best=initial
+        if status in (cp_model.OPTIMAL,cp_model.FEASIBLE):
+            successors={a:b for (a,b),x in edges.items() if solver.boolean_value(x)}
+            route=[p.depot];v=successors[p.depot]
+            while v!=p.depot:
+                route.append(v);v=successors[v]
+            route.append(p.depot)
+            if not p.valid(route):
+                raise RuntimeError('Invalid recombination candidate')
+            if (p.value(route),-p.length(route))>(p.value(best),-p.length(best)):best=route
+        if verbose:
+            print(f'[recombine] before={p.value(initial)} best={p.value(best)}',file=sys.stderr,flush=True)
+        return best
+
     def output(self, route):
         if not self.valid(route):
             raise RuntimeError('Invalid orienteering incumbent')
@@ -381,8 +527,8 @@ class Orienteering:
         return incumbent
 
 
-def solve(instance, time_limit=56.0, seed=0, search="segment-repair"):
-    if search not in ("baseline", "destroy-repair", "hybrid", "segment-repair"):
+def solve(instance, time_limit=56.0, seed=0, search="recombine"):
+    if search not in ("baseline", "destroy-repair", "hybrid", "segment-repair", "block-repair", "recombine"):
         raise ValueError("Unknown search method")
     if not math.isfinite(time_limit) or time_limit <= 0:
         raise ValueError('time_limit must be positive and finite')
@@ -394,9 +540,14 @@ def solve(instance, time_limit=56.0, seed=0, search="segment-repair"):
         best = problem.expand_seed(best, preparation_end)
     if time.monotonic() >= deadline or problem.value(best) == sum(problem.prize):
         return problem.output(best)
-    if search == 'segment-repair':
+    if search in ('segment-repair', 'block-repair', 'recombine'):
         repair_seconds = min(20.0, max(0.0, deadline - time.monotonic()) * .5)
-        best = problem.destroy_repair(best, deadline - repair_seconds, seed)
+        elite_pool = [] if search == 'recombine' else None
+        best = problem.destroy_repair(best, deadline - repair_seconds, seed, elite_pool)
+        if search == 'recombine':
+            return problem.output(problem.recombine(best, deadline - .1, seed, elite_pool))
+        if search == 'block-repair':
+            return problem.output(problem.block_repair(best, deadline - .1, seed))
         return problem.output(problem.segment_repair(best, deadline - .1, seed))
     if search == 'destroy-repair':
         return problem.output(problem.destroy_repair(best, deadline - .1, seed))
