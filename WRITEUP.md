@@ -14,7 +14,7 @@ This submission contains six optimization algorithms, each in its own problem fo
 
 **Problem.** Select a subset of prize-bearing cities and visit them in one depot-to-depot tour within a travel budget. Maximize collected prize while visiting at least three distinct cities, including the depot.
 
-**Algorithm.** Construct a feasible starting cycle, then improve larger-instance seeds through prize-aware insertion and 2-opt route shortening. PyVRP uses iterated local search to improve tours when installed; OR-Tools provides the fallback and handles smaller instances. Scaled prize penalties prioritize collected reward over travel savings. The final validator checks connectivity through the tour sequence, unique visits, minimum tour size, and budget compliance. VROOM was tested but was not retained for this problem because its measured result was weaker.
+**Algorithm.** Construct a feasible starting cycle using prize-aware insertion and 2-opt, then run adaptive destroy-and-repair. The default `segment-repair` mode reserves up to the final 20 search seconds for CP-SAT path repair using two workers: freeze most of the tour, replace a short section with a higher-prize path, and retain only validated improvements. Under the 60-second CLI limit, search ends around 55 seconds to leave time for output. OR-Tools and NumPy are required; PyVRP is only used by optional legacy modes. Progress logs are enabled with `FRONTIER_PROGRESS=1`.
 
 [Implementation](submission/fischetti1998/model.py)
 
@@ -73,13 +73,13 @@ The five solvers `cordeau2006`, `fischetti1998`, `barnhart2000`, `hoffman1993`, 
 
 The downloaded `instances` folders are preserved. The historical [portfolio report](tests/portfolio/summary.json) records the earlier experiment, rather than the current configuration.
 
-## Orienteering destroy-and-repair experiment (reverted)
+## Current orienteering search and experiments
 
-The destroy-and-repair and hybrid experiments have been reverted after lower submission scores. The current orienteering solver is restored to greedy construction followed by PyVRP when installed, with OR-Tools as its fallback. The experimental implementations are archived under `tests/orienteering_repair/archived_solver`; the production entry point no longer accepts `--search`. The new search removes low-prize cities relative to saved travel, contiguous sections, or random groups; repairs with randomized prize-per-added-travel insertion; and shortens tours using 2-opt. Removal strategies receive adaptive weights, and a cooling acceptance rule allows temporary deterioration while preserving the best validated tour. Nonmetric instances are checked after repair. The hybrid uses PyVRP for half the remaining optimization time and repair for the rest.
+The best submitted destroy-and-repair implementation was restored from `submission 2` and is now extended with CP-SAT segment repair. Both the CLI and model default to `segment-repair`; `--search destroy-repair` selects the prior algorithm, while `baseline` and `hybrid` remain available. This supersedes the historical orienteering restoration described above.
 
-On public `large_instance_1`, two serial 60-second runs per method gave baseline prizes 15,842 and 15,969; repair 16,494 and 16,406; hybrid 16,315 and 16,418. All six passed the supplied checker and finished in about 55 seconds. Repair improved mean prize by 3.42%; this is not a measured private leaderboard improvement. These historical local improvements did not justify retaining the changes after the submission regression. All 22 regression tests passed, and repair matched the tiny instance's previous objective of 287. See [full results](tests/orienteering_repair/report.json).
+On public `large_instance_1`, matched 60-second experiments with seeds 0, 1, and 2 gave prior-algorithm objectives 16,494 / 16,408 / 16,315 and segment-repair objectives 16,494 / 16,564 / 16,350. Mean objective improved by 0.39%; all six solutions passed independent validation and finished in approximately 55 seconds. These are local results, not measured private leaderboard improvements. Wall-clock search and parallel CP-SAT can vary between runs. See [results](tests/orienteering_options/segment-summary.json).
 
-Run the restored solver with `python tests/run_benchmarks.py --slugs fischetti1998 --instances large_instance_1 --time-limit 60`.
+Run the default with `python tests/run_benchmarks.py --slugs fischetti1998 --instances large_instance_1 --time-limit 60`.
 
 ## Facility open/close/swap experiment
 

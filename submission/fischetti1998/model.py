@@ -1,10 +1,8 @@
-"""Prize-collecting routing model for the FrontierOR orienteering problem.
+"""Orienteering with prize-aware destroy-and-repair and CP-SAT segment repair.
 
-All cities are optional except the depot; a hard route-length dimension enforces
-its budget and a cardinality constraint requires two nondepot visits. Dropping a
-city costs prize * (budget + 1), making collected prize the primary objective and
-travel length the secondary objective. PyVRP improves large-instance seeds
-when installed; OR-Tools remains the fallback. Every returned tour is validated.
+The default search reserves up to 20 seconds for two-worker CP-SAT path
+repairs. Every replacement preserves feasibility and improves prize, or keeps
+prize while shortening travel. Legacy search modes remain available.
 """
 from __future__ import annotations
 
@@ -250,6 +248,95 @@ class Orienteering:
             print(f'[destroy-repair] finished iterations={iterations} best={best_value}',file=sys.stderr,flush=True)
         return best
 
+    def segment_repair(self, initial, deadline, seed):
+        """Optimize short paths while freezing the rest of a feasible incumbent."""
+        import os
+        import random
+        import sys
+        from ortools.sat.python import cp_model
+
+        problem = self
+        began = time.monotonic()
+        verbose = os.environ.get('FRONTIER_PROGRESS') == '1'
+        if verbose:
+            print(f'[segment-repair] starting objective={self.value(initial)} workers=2', file=sys.stderr, flush=True)
+        rng = random.Random(seed)
+        best = initial[:]
+        attempts = improvements = 0
+        while time.monotonic() < deadline - .1:
+            count = min(rng.choice([6, 8, 12, 16]), len(best) - 3)
+            left = rng.randrange(0, len(best) - count - 2)
+            right = left + count + 1
+            original = best[left:right + 1]
+            anchors = [original[0], original[-1]]
+            outside = set(best[:left + 1] + best[right:])
+            unused = [v for v in range(problem.size) if v not in outside and v not in original]
+            # Prefer high-prize vertices close to the removed path, with randomized
+            # ranking so repeated neighborhoods do not always use the same pool.
+            ranked = sorted(unused, key=lambda v: (
+                problem.prize[v] * rng.uniform(.7, 1.3)
+                / max(1, min(problem.distance[v][u] for u in original)) ** 2), reverse=True)
+            vertices = anchors + original[1:-1] + ranked[:max(10, 30 - count)]
+            n = len(vertices)
+            distance = problem.distance
+            budget = problem.budget - problem.length(best) + problem.length(original)
+            model = cp_model.CpModel()
+            edges = {}
+            arcs = [(1, 0, model.new_constant(1))]
+            selected = {}
+            for i in range(2, n):
+                selected[i] = model.new_bool_var(f'y{i}')
+                arcs.append((i, i, selected[i].Not()))
+            for i in range(n):
+                if i == 1:
+                    continue
+                for j in range(1, n):
+                    if i == j:
+                        continue
+                    if distance[vertices[i]][vertices[j]] > budget:
+                        continue
+                    edge = model.new_bool_var(f'e{i}_{j}')
+                    edges[i, j] = edge
+                    arcs.append((i, j, edge))
+            model.add_circuit(arcs)
+            travel = sum(distance[vertices[i]][vertices[j]] * var for (i, j), var in edges.items())
+            model.add(travel <= budget)
+            # At least two prize cities must remain in the whole route.
+            model.add(sum(selected.values()) >= max(0, 2 - len(set(best[1:-1]) - set(original[1:-1]))))
+            prize = sum(problem.prize[vertices[i]] * var for i, var in selected.items())
+            model.maximize(prize * (problem.budget + 1) - travel)
+            old_edges = set(zip(original, original[1:]))
+            for (i, j), var in edges.items():
+                model.add_hint(var, int((vertices[i], vertices[j]) in old_edges))
+            for i, var in selected.items():
+                model.add_hint(var, int(vertices[i] in original))
+            solver = cp_model.CpSolver()
+            solver.parameters.num_search_workers = 2
+            solver.parameters.random_seed = rng.randrange(2**30)
+            solver.parameters.max_time_in_seconds = min(.5, max(.001, deadline - time.monotonic() - .02))
+            if time.monotonic() >= deadline:
+                break
+            status = solver.solve(model)
+            attempts += 1
+            if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+                continue
+            successors = {i: j for (i, j), var in edges.items() if solver.boolean_value(var)}
+            path = [0]
+            while path[-1] != 1 and len(path) <= n:
+                path.append(successors[path[-1]])
+            candidate = best[:left] + [vertices[i] for i in path] + best[right + 1:]
+            if not problem.valid(candidate):
+                raise RuntimeError('Invalid CP-SAT replacement')
+            if (problem.value(candidate), -problem.length(candidate)) > (problem.value(best), -problem.length(best)):
+                best = candidate
+                improvements += 1
+                if verbose:
+                    print(f'[segment-repair] attempt={attempts} best={problem.value(best)} travel={problem.length(best)} elapsed={time.monotonic()-began:.2f}', file=sys.stderr, flush=True)
+        if verbose:
+            print(f'[segment-repair] finished attempts={attempts} improvements={improvements} best={self.value(best)}', file=sys.stderr, flush=True)
+        return best
+
+
     def output(self, route):
         if not self.valid(route):
             raise RuntimeError('Invalid orienteering incumbent')
@@ -294,8 +381,8 @@ class Orienteering:
         return incumbent
 
 
-def solve(instance, time_limit=56.0, seed=0, search="destroy-repair"):
-    if search not in ("baseline", "destroy-repair", "hybrid"):
+def solve(instance, time_limit=56.0, seed=0, search="segment-repair"):
+    if search not in ("baseline", "destroy-repair", "hybrid", "segment-repair"):
         raise ValueError("Unknown search method")
     if not math.isfinite(time_limit) or time_limit <= 0:
         raise ValueError('time_limit must be positive and finite')
@@ -307,6 +394,10 @@ def solve(instance, time_limit=56.0, seed=0, search="destroy-repair"):
         best = problem.expand_seed(best, preparation_end)
     if time.monotonic() >= deadline or problem.value(best) == sum(problem.prize):
         return problem.output(best)
+    if search == 'segment-repair':
+        repair_seconds = min(20.0, max(0.0, deadline - time.monotonic()) * .5)
+        best = problem.destroy_repair(best, deadline - repair_seconds, seed)
+        return problem.output(problem.segment_repair(best, deadline - .1, seed))
     if search == 'destroy-repair':
         return problem.output(problem.destroy_repair(best, deadline - .1, seed))
     if search == 'hybrid':
