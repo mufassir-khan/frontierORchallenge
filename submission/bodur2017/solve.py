@@ -24,6 +24,7 @@ def main(argv=None):
     command.add_argument('--output', required=True, type=Path)
     command.add_argument('--time-limit', type=float, default=60.0)
     command.add_argument('--seed', type=int, default=0)
+    command.add_argument('--search',choices=['baseline','open-close-swap','scenario-cluster','reuse','adaptive','combined','combined-local','annealing-flow','tabu-flow','ils-flow','multistart-flow','annealing-wide','full-flow','benders-scip','benders-scip-shared','benders-scip-greedy'],default='annealing-flow')
     args = command.parse_args(argv)
     if not math.isfinite(args.time_limit) or args.time_limit <= 0:
         command.error('--time-limit must be finite and positive')
@@ -33,11 +34,11 @@ def main(argv=None):
         from model import solve
         # Reading/imports count toward the wall clock. Allow time for independent
         # validation, JSON serialization and process shutdown before the kill.
-        reserve = min(5.0, 0.15 * args.time_limit)
+        reserve = min(2.0, 0.10 * args.time_limit) if args.search.endswith('-flow') or (args.search == 'annealing-wide' or args.search.startswith('benders-scip')) else min(5.0, 0.15 * args.time_limit)
         available = args.time_limit - reserve - (time.monotonic() - began)
         if available <= 0:
             raise RuntimeError('No search time remains after input loading')
-        solution = solve(instance, time_limit=available, seed=args.seed)
+        solution = solve(instance, time_limit=available, seed=args.seed, search=args.search)
         objective = solution.get('objective_value')
         if isinstance(objective, bool) or not isinstance(objective, (int, float)) or not math.isfinite(objective):
             raise ValueError('The solver returned an invalid objective_value')

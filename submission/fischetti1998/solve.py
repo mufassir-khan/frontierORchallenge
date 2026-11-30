@@ -24,6 +24,7 @@ def main(argv=None):
     command.add_argument('--output', required=True, type=Path)
     command.add_argument('--time-limit', type=float, default=60.0)
     command.add_argument('--seed', type=int, default=0)
+    command.add_argument('--search', choices=['baseline','destroy-repair','hybrid'],default='destroy-repair')
     args = command.parse_args(argv)
     if not math.isfinite(args.time_limit) or args.time_limit <= 0:
         command.error('--time-limit must be finite and positive')
@@ -37,7 +38,7 @@ def main(argv=None):
         available = args.time_limit - reserve - (time.monotonic() - began)
         if available <= 0:
             raise RuntimeError('No search time remains after input loading')
-        solution = solve(instance, time_limit=available, seed=args.seed)
+        solution = solve(instance, time_limit=available, seed=args.seed, search=args.search)
         objective = solution.get('objective_value')
         if isinstance(objective, bool) or not isinstance(objective, (int, float)) or not math.isfinite(objective):
             raise ValueError('The solver returned an invalid objective_value')

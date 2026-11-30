@@ -158,6 +158,98 @@ class Orienteering:
                         best = route[:]
         return best
 
+    def destroy_repair(self, initial, deadline, seed):
+        """Prize-aware removal, randomized insertion, and route shortening."""
+        import os
+        import sys
+        rng = np.random.default_rng(seed)
+        distances = np.asarray(self.distance, dtype=np.int64)
+        prizes = np.asarray(self.prize, dtype=float)
+        best = current = initial[:]
+        best_value = current_value = self.value(best)
+        began = time.monotonic()
+        iterations = 0
+        counts = [0, 0, 0]
+        gains = [1.0, 1.0, 1.0]
+        verbose = os.environ.get('FRONTIER_PROGRESS') == '1'
+
+        def shorten(route):
+            for _ in range(12):
+                if len(route) < 5 or time.monotonic() >= deadline:
+                    break
+                a = np.asarray(route[:-1]); b = np.asarray(route[1:])
+                delta = distances[a[:, None], a] + distances[b[:, None], b] - distances[a, b][:, None] - distances[a, b]
+                allowed = np.triu(np.ones(delta.shape, dtype=bool), 2)
+                allowed[0, -1] = False
+                delta = np.where(allowed, delta, 0)
+                i, j = np.unravel_index(delta.argmin(), delta.shape)
+                if delta[i, j] >= 0:
+                    break
+                route[i+1:j+1] = reversed(route[i+1:j+1])
+            return route
+
+        while time.monotonic() < deadline:
+            iterations += 1
+            # Diversify occasionally from the best tour, otherwise retain the
+            # current accepted walk through the neighbourhood.
+            route = (best if iterations % 15 == 0 else current)[:]
+            interior = route[1:-1]
+            amount = min(len(interior)-2, max(1, int(len(interior)*rng.uniform(.08, .35))))
+            weights = np.asarray(gains) / (np.asarray(counts) + 1)
+            probabilities = .2/3 + .8*weights/weights.sum()
+            operator = int(rng.choice(3, p=probabilities))
+            counts[operator] += 1
+            if operator == 0:
+                # Low prize relative to the travel saved by removing the city.
+                a=np.asarray(route[:-2]); v=np.asarray(interior); b=np.asarray(route[2:])
+                savings=distances[a,v]+distances[v,b]-distances[a,b]
+                merit=prizes[v]/np.maximum(1, savings)
+                ranked=np.argsort(merit*rng.uniform(.6,1.4,len(v)))
+                removed=set(v[ranked[:amount]].tolist())
+            elif operator == 1:
+                # Remove a contiguous section to permit a different region.
+                start=int(rng.integers(len(interior)))
+                removed={interior[(start+j)%len(interior)] for j in range(amount)}
+            else:
+                removed=set(rng.choice(interior, amount, replace=False).tolist())
+            route=shorten([v for v in route if v not in removed])
+            exponent=float(rng.choice([.6, .85, 1., 1.2, 1.5]))
+            for _ in range(3):
+                route=shorten(route)
+                length=self.length(route)
+                visited=set(route)
+                unused=np.asarray([v for v in range(self.size) if v not in visited],dtype=int)
+                while len(unused) and time.monotonic()<deadline:
+                    a=np.asarray(route[:-1]); b=np.asarray(route[1:])
+                    increments=distances[a[:,None],unused]+distances[unused,b[:,None]]-distances[a,b][:,None]
+                    positions=increments.argmin(axis=0)
+                    costs=increments[positions,np.arange(len(unused))]
+                    fits=length+costs<=self.budget
+                    if not fits.any(): break
+                    scores=(prizes[unused]+.01)/np.maximum(.1,costs)**exponent
+                    scores*=rng.uniform(.8,1.2,len(unused))
+                    scores[~fits]=-np.inf
+                    chosen=int(scores.argmax())
+                    route.insert(int(positions[chosen])+1,int(unused[chosen]))
+                    length+=int(costs[chosen])
+                    unused=np.delete(unused,chosen)
+            if not self.valid(route):
+                continue  # Removal can increase length on nonmetric instances.
+            value=self.value(route)
+            if (value,-self.length(route))>(best_value,-self.length(best)):
+                gain=value-best_value
+                gains[operator]+=max(1,gain)
+                best,best_value=route[:],value
+                if verbose:
+                    print(f'[destroy-repair] iteration={iterations} best={value} travel={self.length(best)}/{self.budget}',file=sys.stderr,flush=True)
+            remaining=max(0,(deadline-time.monotonic())/max(.001,deadline-began))
+            temperature=max(.2,best_value*.003*remaining)
+            if value>=current_value or rng.random()<math.exp(max(-700,(value-current_value)/temperature)):
+                current,current_value=route,value
+        if verbose:
+            print(f'[destroy-repair] finished iterations={iterations} best={best_value}',file=sys.stderr,flush=True)
+        return best
+
     def output(self, route):
         if not self.valid(route):
             raise RuntimeError('Invalid orienteering incumbent')
@@ -202,7 +294,9 @@ class Orienteering:
         return incumbent
 
 
-def solve(instance, time_limit=56.0, seed=0):
+def solve(instance, time_limit=56.0, seed=0, search="destroy-repair"):
+    if search not in ("baseline", "destroy-repair", "hybrid"):
+        raise ValueError("Unknown search method")
     if not math.isfinite(time_limit) or time_limit <= 0:
         raise ValueError('time_limit must be positive and finite')
     deadline = time.monotonic() + time_limit
@@ -213,6 +307,16 @@ def solve(instance, time_limit=56.0, seed=0):
         best = problem.expand_seed(best, preparation_end)
     if time.monotonic() >= deadline or problem.value(best) == sum(problem.prize):
         return problem.output(best)
+    if search == 'destroy-repair':
+        return problem.output(problem.destroy_repair(best, deadline - .1, seed))
+    if search == 'hybrid':
+        try:
+            candidate = problem.genetic_candidate(best, time.monotonic() + max(0, deadline-time.monotonic())*.5, seed)
+        except (ImportError, ValueError, RuntimeError, TypeError, AttributeError):
+            candidate = None
+        if candidate is not None:
+            best = candidate
+        return problem.output(problem.destroy_repair(best, deadline - .1, seed))
     if problem.size > 60 and deadline - time.monotonic() > 1:
         try:
             candidate = problem.genetic_candidate(best, deadline - 0.1, seed)
