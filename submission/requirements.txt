@@ -1,5 +1,8 @@
 # Add these lines to the challenge's Extra packages field when submitting.
-# The runtime does not install packages from this file; routing falls back to
-# the preinstalled OR-Tools if these optional accelerators are absent.
+# The runtime does not install packages from this file. Optional accelerators
+# fall back to the original implementations when unavailable.
 pyvroom==1.15.2
 pyvrp==0.14.0
+
+# Optional acceleration of handwritten orienteering route-cost calculations.
+numba==0.68.1

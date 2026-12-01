@@ -23,6 +23,35 @@ def _integer(value, name):
     return int(number)
 
 
+def _route_cost_kernel(distance, route):
+    total = 0
+    for i in range(len(route) - 1):
+        total += distance[route[i], route[i + 1]]
+    return total
+
+
+_COMPILED_ROUTE_COST = None
+
+
+def _optional_route_cost(distance):
+    global _COMPILED_ROUTE_COST
+    import os
+    if os.environ.get('FRONTIER_NUMBA', '1') != '1':
+        return None
+    try:
+        import numpy as np
+        from numba import njit
+    except ImportError:
+        return None
+    # Preserve Python integer semantics when an instance exceeds int64 range.
+    if max(max(row) for row in distance) * (len(distance) + 1) >= 2**62:
+        return None
+    matrix = np.asarray(distance, dtype=np.int64)
+    if _COMPILED_ROUTE_COST is None:
+        _COMPILED_ROUTE_COST = njit(cache=False, fastmath=False)(_route_cost_kernel)
+    return _COMPILED_ROUTE_COST, matrix, np
+
+
 class Orienteering:
     def __init__(self, instance):
         self.ids = sorted(int(key) for key in instance['prizes'])
@@ -46,7 +75,12 @@ class Orienteering:
         if self.prize[self.depot] != 0:
             raise ValueError('The depot prize must be zero')
 
+        self._route_acceleration = _optional_route_cost(self.distance)
+
     def length(self, tour):
+        if self._route_acceleration is not None:
+            kernel, distance, np = self._route_acceleration
+            return kernel(distance, np.asarray(tour, dtype=np.int64))
         return sum(self.distance[a][b] for a, b in zip(tour, tour[1:]))
 
     def value(self, tour):

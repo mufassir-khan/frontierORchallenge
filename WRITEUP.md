@@ -54,11 +54,12 @@ This submission contains six optimization algorithms, each in its own problem fo
 
 All entry points accept `--problem`, `--instance`, `--output`, and `--time-limit`. Search budgets leave time to write the solution and exit. Each problem folder is self-contained, and runtime computation uses no network services.
 
-For the optional routing improvements, enter these versions in the challenge's **Extra packages** field; including the requirements file alone does not install them:
+For the optional routing improvements and orienteering acceleration, enter these versions in the challenge's **Extra packages** field; including the requirements file alone does not install them:
 
 ```text
 pyvroom==1.15.2
 pyvrp==0.14.0
+numba==0.68.1
 ```
 
 Local validation passed **16 public benchmark cases within 60 seconds**. These are feasibility and runtime checks, not confirmation of private leaderboard scores. Regression tests also cover timing, capacity, rational base constraints, optional-engine failures, and recovery from optimization-worker failures.
@@ -118,3 +119,11 @@ The greedy variant also evaluates a cost/capacity opening pattern and retains wh
 With 60-second public-instance allocations, greedy-warm-start Benders returned 63,738.290935 on both large-instance seeds, versus annealing's 63,726.606006. Basic callback Benders returned 63,743.051170 and 63,727.526524; shared-cut Benders returned 63,806.389192 and 63,773.438640. Large Benders runs took about 55.7 seconds and retained gaps around 0.7–0.8%. All variants matched the tiny objective 74,706.089881 in about 0.5–0.6 seconds with a reported zero gap; annealing took about 38 seconds. Both synthetic region cases returned 618, with zero Benders gaps. These are public/synthetic results, not private-score predictions.
 
 All 20 comparison outputs passed feasibility and runtime checks. Bounds were independently checked against exhaustive small-instance solutions and a 300-scenario aggregation case. The submission default remains `annealing-flow`. Callback experiments require `pyscipopt==6.3.0` and `highspy==1.16.0` (installed locally; add them to Extra packages only if submitting a callback variant). Run `python tests/run_benchmarks.py --slugs bodur2017 --instances tiny_instance large_instance_1 --time-limit 60 --search benders-scip-greedy`. See [full results](tests/facility_callback_benders/report.json) and the [SCIP callback documentation](https://pyscipopt.readthedocs.io/en/stable/tutorials/lazycons.html).
+
+## Selective Numba acceleration
+
+Numba is enabled only for `fischetti1998`'s handwritten route-length summation. The recombination algorithm, NumPy neighborhoods, random-number generation, and external solver calls remain unchanged. The other five solvers were tested with targeted Numba candidates and restored because their final objective did not improve. `FRONTIER_NUMBA=0` disables the retained kernel; absence of Numba automatically uses the original Python code. Kernels use no disk cache, no additional worker threads, and no relaxed floating-point arithmetic. Very large integer distances fall back to Python to preserve integer range.
+
+Fresh-process 60-second comparisons included compilation. Orienteering's five-seed mean prize rose from 16,744.8 to 16,827.2 (+0.49%), with three wins and two small regressions. The two-seed means for flow (4,951), DARP (475.297340), facility location (63,726.606006), VRP (13,154), and crew scheduling (657) were unchanged. The first facility experiment regressed because compilation distorted its per-scenario runtime estimate; moving compilation before that estimator, still inside the global budget, restored parity but did not improve its objective.
+
+All 32 large-instance runs and six accelerated tiny-instance checks passed their supplied checkers within their time limits. This is public-instance evidence, not a private leaderboard guarantee. Numba 0.68.1 was tested with Python 3.12 and NumPy 2.5.5. Add the pinned Numba line to Extra packages to activate it on the platform. See the [comparison report](tests/numba/report.json). The archived candidates, original solvers, kernel tests, and benchmark runner are in `tests/numba/` for reproducibility.
